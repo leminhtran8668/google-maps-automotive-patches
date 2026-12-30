@@ -23,8 +23,8 @@ import java.util.logging.Logger
 // logging VE, subtitle) is wrapped in a list item and added to a list builder; About & help is the
 // last row. A "UI density" row is built the same way, with About's row and item types, VE and
 // builder, right before About. Required: without the row the density cannot be changed.
-// "Driver side", the rows of the separate patches when included ("BYD battery", the car name for Send
-// to car) and "Report a problem" follow it, built the same way.
+// "Language", "Driver side", "Color scheme", the rows of the separate patches when included ("BYD battery", the car name
+// for Send to car), "Report a problem" and "Updates" follow it, built the same way.
 // The rows are skipped while SafeMode turns them off, so a tester can check whether they break
 // Maps' Settings on a car.
 
@@ -123,7 +123,7 @@ private fun aboutRow(method: Method, aboutTitle: Long): AboutRow {
 }
 
 // [settingsRowClasses]: the extension classes whose getSettingsTitle/Summary/Action build one row each,
-// in this order.
+// in this order. A null title leaves the row out: a car without what the row is for.
 internal fun BytecodePatchContext.addSettingsRows(settingsRowClasses: List<String>) {
     val settingsTitle = resourceId(ResourceType.STRING, "CAR_SETTINGS_TITLE")
     val aboutTitle = resourceId(ResourceType.STRING, "CAR_ABOUT_AND_HELP")
@@ -185,9 +185,12 @@ internal fun BytecodePatchContext.addSettingsRows(settingsRowClasses: List<Strin
             appendLine("invoke-static { v$context }, $SAFE_MODE_CLASS->settingsRows(Landroid/content/Context;)Z")
             appendLine("move-result v$value")
             appendLine("if-eqz v$value, :morphe_settings_rows_end")
-            settingsRowClasses.forEach { extension ->
+            settingsRowClasses.forEachIndexed { index, extension ->
+                if (index > 0) appendLine(":morphe_settings_row_$index")
+                val next = if (index < settingsRowClasses.lastIndex) "morphe_settings_row_${index + 1}" else "morphe_settings_rows_end"
                 appendLine("invoke-static { v$context }, $extension->getSettingsTitle(Landroid/content/Context;)Ljava/lang/String;")
                 appendLine("move-result-object v$title")
+                appendLine("if-eqz v$title, :$next")
                 appendLine("invoke-static { v$context }, $extension->getSettingsSummary(Landroid/content/Context;)Ljava/lang/String;")
                 appendLine("move-result-object v$summary")
                 if (viewGroupRegister == null) appendLine("const/4 v$value, 0x0")

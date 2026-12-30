@@ -1,13 +1,11 @@
 package app.morphe.extension.mapsautomotive.patches;
 
 import android.app.Activity;
-import android.app.AlertDialog;
 import android.app.Application;
 import android.content.ComponentName;
 import android.content.Context;
 import android.content.Intent;
 import android.content.pm.PackageManager;
-import android.content.res.Configuration;
 import android.graphics.Bitmap;
 import android.graphics.Color;
 import android.graphics.Typeface;
@@ -23,6 +21,7 @@ import android.util.TypedValue;
 import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
+import android.view.Window;
 import android.widget.BaseAdapter;
 import android.widget.Button;
 import android.widget.EditText;
@@ -30,7 +29,6 @@ import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.ListView;
 import android.widget.ScrollView;
-import android.widget.Switch;
 import android.widget.TextView;
 import android.widget.Toast;
 
@@ -99,13 +97,23 @@ public final class ReportPatch {
 
     /**
      * From Application.onCreate (CrashLogPatch), in the main process: the uploader, the native crash
-     * check, the main thread watchdog, the start log and the start notices.
+     * check, the main thread watchdog, the start log, the network and boot line and the start notices.
      */
     static void onAppStart(Context context) {
         try {
             if (!context.getPackageName().equals(Application.getProcessName())) return;
             if (configured()) ReportUploader.start(context);
-            Utils.runOnBackgroundThread(() -> NativeCrashes.check(context, true));
+            Utils.runOnBackgroundThread(() -> {
+                try {
+                    NativeCrashes.check(context, true);
+                } finally {
+                    HudCluster.onCrashesChecked(context);
+                }
+            });
+            Utils.runOnBackgroundThread(() -> ReportDiagnostics.logStart(context));
+            SendToCarStatus.refreshAfterStart(context);
+            SendToCarPush.install(context);
+            UpdateCheck.start(context);
             MainWatchdog.start();
             StartLogcat.start(context);
             Utils.runOnBackgroundThread(() -> setLauncherEntry(context));
@@ -205,13 +213,13 @@ public final class ReportPatch {
             }
             int off = SafeMode.switchedOff();
             if (off > 0) return thai ? "ปิดฟีเจอร์อยู่ " + off + " รายการ · แตะเพื่อดู" : off + (off == 1 ? " feature" : " features") + " off · tap to see";
-            if (!configured()) return thai ? "ไม่ได้ตั้งค่าการส่งรายงานใน build นี้ · ฟีเจอร์เสริม" : "Not set up in this build · extra features";
+            if (!configured()) return thai ? "ส่งไม่ได้ใน build นี้ · เปิด/ปิดฟีเจอร์" : "Sending not set up · features on/off";
             int queued = ReportStore.queuedCount(context);
             if (queued > 0) return thai ? "รอส่ง " + queued + " รายงาน" : queued + " waiting to send";
         } catch (RuntimeException error) {
             ReportLog.w(TAG, "report state unreadable", error);
         }
-        return thai ? "ส่งบันทึกให้ผู้พัฒนาแพตช์ ดูได้ก่อนส่ง · ฟีเจอร์เสริม" : "Send logs to the patch developer, reviewed first · extra features";
+        return thai ? "ส่งบันทึก · เปิด/ปิดฟีเจอร์" : "Send logs · features on/off";
     }
 
     /** Injection point: the row's click action, which opens the report screen. */
@@ -253,6 +261,20 @@ public final class ReportPatch {
         };
     }
 
+    /** Fills the open report screen again, if there is one in this process (its update row after a check). Main thread. */
+    static void refreshScreen() {
+        Runnable refresh = screenRefresh;
+        if (refresh != null) refresh.run();
+    }
+
+    /** Whether a switch on the open screen differs from its stored state and waits for its restart. Main thread. */
+    static boolean switchesChanged() {
+        for (Map.Entry<String, Boolean> pending : pendingSwitches.entrySet()) {
+            if (pending.getValue() != (!SafeMode.automatic() && SafeMode.switchOn(pending.getKey()))) return true;
+        }
+        return false;
+    }
+
     /** Only for the screen that attached last: a screen opened again can attach before the old one is destroyed. */
     static void detachScreen(Activity host) {
         if (screenHost == null || screenHost.get() != host) return;
@@ -262,7 +284,8 @@ public final class ReportPatch {
         pendingSwitches.clear();
     }
 
-    // The screen: safe mode, the GitHub link, a new report, the queued, sent, failed and expired ones, then the switches.
+    // The screen: safe mode, a new report, the queued, sent, failed and expired ones, the update and GitHub rows, then
+    // the switches (the long list last).
     private static void fillScreen(Activity host, Views views, LinearLayout content, boolean thai, Runnable refresh) {
         content.removeAllViews();
         Context app = host.getApplicationContext();
@@ -272,7 +295,7 @@ public final class ReportPatch {
             safeMode.setText(thai ? "Safe mode: ฟีเจอร์เสริมปิดอยู่" : "Safe mode: extra features are off");
             safeMode.setPadding(views.px(24), views.px(8), views.px(24), 0);
             content.addView(safeMode);
-            SimpleDateFormat local = new SimpleDateFormat("d MMM HH:mm", Locale.getDefault());
+            SimpleDateFormat local = localFormat(thai);
             content.addView(views.paragraph(thai
                     ? "แอปเด้ง 2 ครั้งภายใน 10 นาที (" + local.format(new Date(SafeMode.automaticSince()))
                     + ") ส่งรายงานด้านล่าง แล้วเปิดฟีเจอร์กลับที่ \"ฟีเจอร์เสริม\""
@@ -280,17 +303,11 @@ public final class ReportPatch {
                     + "). Send a report below, then turn features back on under \"Extra features\"."));
             content.addView(views.divider());
         }
-        addGitHubRow(host, views, content, thai);
-        content.addView(views.divider());
-        TextView intro = views.paragraph(thai
-                ? "ส่งบันทึกการทำงานของแอปให้ผู้พัฒนาแพตช์เพื่อแก้ปัญหา คุณจะเห็นข้อมูลทั้งหมดก่อนส่ง และลบได้ทุกเมื่อ"
-                : "Send the app's own logs to the patch developer to fix a problem. You see everything before it is sent and can delete it any time.");
-        content.addView(intro);
         List<ReportStore.Entry> entries = ReportStore.entries(app);
         if (!configured()) {
             content.addView(views.paragraph(thai
-                    ? "Build นี้ไม่ได้ตั้งค่าเซิร์ฟเวอร์รายงาน จึงส่งไม่ได้ แจ้งปัญหาที่ GitHub ตามลิงก์ด้านบนแทน"
-                    : "This build has no report server, so reports cannot be sent. Report the problem on GitHub with the link above."));
+                    ? "Build นี้ไม่ได้ตั้งค่าเซิร์ฟเวอร์รายงาน จึงส่งไม่ได้ แจ้งปัญหาที่ GitHub ตามลิงก์ด้านล่างแทน"
+                    : "This build has no report server, so reports cannot be sent. Report the problem on GitHub with the link below."));
         } else {
             int queued = 0;
             for (ReportStore.Entry entry : entries) if (ReportStore.QUEUED.equals(entry.state)) queued++;
@@ -302,12 +319,14 @@ public final class ReportPatch {
             create.setAlpha(full ? 0.5f : 1f);
             create.setOnClickListener(view -> startReport(host));
             content.addView(create);
+            content.addView(views.paragraph(thai
+                    ? "ส่งบันทึกของแอปให้ผู้พัฒนาแพตช์ ดูทั้งหมดได้ก่อนส่ง ลบได้ทุกเมื่อ"
+                    : "Sends the app's logs to the patch developer. You see everything first and can delete it any time."));
             if (full) {
                 content.addView(views.paragraph(thai ? "รอส่งครบ " + ReportStore.MAX_QUEUED + " รายงานแล้ว ลบรายงานที่รอส่งก่อน"
                         : ReportStore.MAX_QUEUED + " reports are waiting already. Delete a waiting one first."));
             }
         }
-        if (!entries.isEmpty()) content.addView(views.divider());
         for (ReportStore.Entry entry : entries) {
             LinearLayout row = views.horizontal();
             row.setMinimumHeight(views.px(56));
@@ -321,10 +340,11 @@ public final class ReportPatch {
             texts.addView(sub);
             row.addView(texts, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
             if (ReportStore.SENT.equals(entry.state) && entry.id != null) {
-                // The issue QR code with this report's ID, also after its status dialog was closed.
+                // The QR code of this report's conversation page (a GitHub issue for an entry without a token), also
+                // after its status dialog was closed.
                 Button qr = new Button(views.themed, null, android.R.attr.buttonBarButtonStyle);
                 qr.setText(thai ? "แสดง QR" : "QR code");
-                qr.setOnClickListener(view -> showGitHub(host, entry.id, entry.patchesVersion, entry.appVersion, thai));
+                qr.setOnClickListener(view -> showReportQr(host, entry, thai));
                 row.addView(qr, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
             }
             Button delete = new Button(views.themed, null, android.R.attr.buttonBarButtonStyle);
@@ -333,6 +353,9 @@ public final class ReportPatch {
             row.addView(delete, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
             content.addView(row);
         }
+        content.addView(views.divider());
+        addUpdateRow(host, views, content, thai);
+        addGitHubRow(host, views, content, thai);
         addFeatures(host, views, content, thai);
     }
 
@@ -357,7 +380,28 @@ public final class ReportPatch {
         content.addView(row);
     }
 
-    /** "Patches 0.1.5 · Google Maps 26.10.120003.E", this build's: the report screen's subtitle. */
+    /** Whether a newer version is released (UpdateCheck): its status, and its dialog on a tap. */
+    private static void addUpdateRow(Activity host, Views views, LinearLayout content, boolean thai) {
+        LinearLayout row = views.horizontal();
+        row.setMinimumHeight(views.px(56));
+        row.setPadding(views.px(24), views.px(4), views.px(24), views.px(4));
+        LinearLayout texts = views.vertical();
+        TextView title = views.text(16, views.primary, false);
+        title.setText(UpdateCheck.getSettingsTitle(host));
+        TextView status = views.text(13, views.secondary, false);
+        status.setText(UpdateCheck.getSettingsSummary(host));
+        texts.addView(title);
+        texts.addView(status);
+        row.addView(texts, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
+        TypedValue ripple = new TypedValue();
+        if (views.themed.getTheme().resolveAttribute(android.R.attr.selectableItemBackground, ripple, true)) {
+            row.setBackgroundResource(ripple.resourceId);
+        }
+        row.setOnClickListener(view -> UpdateCheck.show(host, null));
+        content.addView(row);
+    }
+
+    /** "Patches 0.1.5 · Google Maps 26.11.300005.E", this build's: the report screen's subtitle. */
     static String versions(Context context, boolean thai) {
         return versionLine(Utils.getPatchesReleaseVersion(), appVersion(context), thai);
     }
@@ -390,6 +434,86 @@ public final class ReportPatch {
         }
     }
 
+    /** The report server refuses this version's reports (ReportUploader.updateBeforeReport): update to [target] first. */
+    private static void showUpdateFirst(Activity host, String target, boolean thai) {
+        new M3.Builder(host)
+                .setTitle(thai ? "อัปเดตก่อน" : "Update first")
+                .setMessage(thai ? "เวอร์ชันนี้ส่งรายงานไม่ได้แล้ว อัปเดตเป็น " + target + " ก่อน แล้วค่อยส่งรายงาน"
+                        : "This version can no longer send reports. Update to " + target + " first, then send the report.")
+                .setPositiveButton(thai ? "อัปเดต" : "Update", (dialog, which) -> UpdateCheck.show(host, null))
+                .setNegativeButton(thai ? "ยกเลิก" : "Cancel", null)
+                .show();
+    }
+
+    /** A sent report's QR code: its conversation page, or a GitHub issue for an entry without a token. */
+    private static void showReportQr(Activity host, ReportStore.Entry entry, boolean thai) {
+        if (entry.deleteToken != null && configured()) showConversation(host, entry, thai);
+        else showGitHub(host, entry.id, entry.patchesVersion, entry.appVersion, thai);
+    }
+
+    /** The report's conversation page on the report server: the report ID and its token (the delete token). */
+    static String conversationUrl(String server, String id, String token, boolean thai) {
+        try {
+            return server + "/c/" + URLEncoder.encode(id, "UTF-8") + "?k=" + URLEncoder.encode(token, "UTF-8")
+                    + "&l=" + (thai ? "th" : "en");
+        } catch (UnsupportedEncodingException impossible) {
+            return null; // every Android has UTF-8
+        }
+    }
+
+    /**
+     * The QR code of the report's conversation page, for a phone to scan: there the reporter writes to the developer
+     * and reads the replies. No notification comes, so the text says to open the page again. A browser on this device
+     * gets a button too.
+     */
+    private static void showConversation(Activity host, ReportStore.Entry entry, boolean thai) {
+        String url = conversationUrl(URL, entry.id, entry.deleteToken, thai);
+        QrCode code = url == null ? null : QrCode.encode(url);
+        if (code == null) {
+            showGitHub(host, entry.id, entry.patchesVersion, entry.appVersion, thai);
+            return;
+        }
+        M3.Builder builder = new M3.Builder(host).setTitle(thai ? "คุยกับผู้พัฒนา" : "Talk to the developer");
+        Views views = new Views(builder.getContext());
+        int screen = Math.min(host.getResources().getDisplayMetrics().widthPixels, host.getResources().getDisplayMetrics().heightPixels);
+        QrLayout layout = QrLayout.of(host, views, Math.min(views.px(280), screen / 2));
+        LinearLayout content = layout.sideBySide ? views.horizontal() : views.vertical();
+        content.setPadding(views.px(24), views.px(8), views.px(24), views.px(8));
+        ImageView image = new ImageView(views.themed);
+        image.setImageBitmap(qrBitmap(code, layout.qrSide));
+        image.setContentDescription(thai ? "QR code ของหน้าคุยเรื่องรายงานนี้" : "QR code of this report's conversation page");
+        LinearLayout.LayoutParams imageLayout = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        imageLayout.gravity = Gravity.CENTER_HORIZONTAL;
+        content.addView(image, imageLayout);
+        String text = (thai
+                ? "สแกนด้วยมือถือ เพื่อเปิดหน้าคุยเรื่องรายงานนี้ เขียนถึงผู้พัฒนาและอ่านคำตอบได้ที่นั่น"
+                + " ไม่มีการแจ้งเตือนเมื่อมีคำตอบ เก็บลิงก์ไว้หรือสแกน QR นี้อีกครั้งเพื่อดู"
+                : "Scan it with your phone to open this report's conversation page. Write to the developer and read the"
+                + " replies there. You get no notification when the developer replies, so keep the link or scan this code again.")
+                + "\n\n" + (thai ? "รหัสรายงาน " : "Report ID ") + entry.id
+                + "\n" + URL.replaceFirst("^https://", "");
+        TextView message = views.text(15, views.secondary, false);
+        message.setLineSpacing(0, 1.2f);
+        message.setText(text);
+        if (layout.sideBySide) {
+            message.setPadding(views.px(24), 0, 0, 0);
+            content.addView(message, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
+        } else {
+            message.setPadding(0, views.px(12), 0, 0);
+            content.addView(message);
+        }
+        ScrollView root = new ScrollView(views.themed);
+        root.addView(content);
+        builder.setView(root).setPositiveButton(thai ? "ปิดหน้าต่าง" : "Close", null);
+        Intent view = new Intent(Intent.ACTION_VIEW, Uri.parse(url)).addCategory(Intent.CATEGORY_BROWSABLE)
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+        boolean browser = hasBrowser(host, view);
+        if (browser) builder.setNeutralButton(thai ? "เปิดในเบราว์เซอร์" : "Open in browser", (dialog, which) -> openLink(host, view, thai));
+        ReportLog.i(TAG, "conversation dialog: QR version " + code.version + ", mask " + code.mask
+                + (browser ? ", browser" : ", no browser") + ", " + layout.describe(views));
+        layout.apply(builder.show());
+    }
+
     /**
      * The QR code of a new GitHub issue (the report ID and versions filled in where known), for a phone to
      * scan: the head unit may have no browser, and a phone has the user's GitHub sign-in. A browser on this
@@ -411,15 +535,16 @@ public final class ReportPatch {
         }
         // Both, or the text does not say "versions".
         boolean versionsFilled = bundleFilled && mapsFilled;
-        AlertDialog.Builder builder = new AlertDialog.Builder(host).setTitle(thai ? "แจ้งปัญหาที่ GitHub" : "Report on GitHub");
+        M3.Builder builder = new M3.Builder(host).setTitle(thai ? "แจ้งปัญหาที่ GitHub" : "Report on GitHub");
         Views views = new Views(builder.getContext());
-        boolean landscape = host.getResources().getConfiguration().orientation == Configuration.ORIENTATION_LANDSCAPE;
+        int screen = Math.min(host.getResources().getDisplayMetrics().widthPixels, host.getResources().getDisplayMetrics().heightPixels);
+        QrLayout layout = QrLayout.of(host, views, Math.min(views.px(280), screen / 2));
+        boolean landscape = layout.sideBySide;
         LinearLayout content = landscape ? views.horizontal() : views.vertical();
         content.setPadding(views.px(24), views.px(8), views.px(24), views.px(8));
         if (code != null) {
-            int screen = Math.min(host.getResources().getDisplayMetrics().widthPixels, host.getResources().getDisplayMetrics().heightPixels);
             ImageView image = new ImageView(views.themed);
-            image.setImageBitmap(qrBitmap(code, Math.min(views.px(280), screen / 2)));
+            image.setImageBitmap(qrBitmap(code, layout.qrSide));
             image.setContentDescription(thai ? "QR code ของ issue ใหม่" : "QR code of a new issue");
             LinearLayout.LayoutParams imageLayout = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
             imageLayout.gravity = Gravity.CENTER_HORIZONTAL;
@@ -432,8 +557,8 @@ public final class ReportPatch {
                 : "Scan it with your phone to open a new GitHub issue" + (idFilled || versionsFilled ? " with " + (idFilled ? "the report ID" : "")
                         + (both ? " and " : "") + (versionsFilled ? "the versions" : "") + " filled in" : "") + ".");
         if (reportId == null && configured()) {
-            text.append(thai ? " ถ้าส่งรายงานได้ ให้ส่งก่อน QR ของรายงานที่ส่งแล้ว (หลังกดส่ง หรือที่แถวของรายงานในหน้านี้) จะกรอกรหัสรายงานให้ด้วย"
-                    : " If you can, send a report first: a sent report's QR code (after sending, or on its row on this screen) fills in its ID too.");
+            text.append(thai ? " ส่งรายงานก่อนถ้าทำได้ QR ของรายงานที่ส่งแล้วจะกรอกรหัสให้ด้วย"
+                    : " Send a report first if you can. A sent report's QR code fills in its ID too.");
         }
         text.append("\n\n");
         if (reportId != null) text.append(thai ? "รหัสรายงาน " : "Report ID ").append(reportId).append('\n');
@@ -466,11 +591,12 @@ public final class ReportPatch {
         if (browser) builder.setNeutralButton(thai ? "เปิดในเบราว์เซอร์" : "Open in browser", (dialog, which) -> openLink(host, view, thai));
         ReportLog.i(TAG, "GitHub dialog: " + (code == null ? "no QR code" : "QR version " + code.version + ", mask " + code.mask)
                 + ", filled:" + (idFilled ? " report-id" : "") + (bundleFilled ? " bundle" : "") + (mapsFilled ? " maps" : "")
-                + (idFilled || bundleFilled || mapsFilled ? "" : " none") + (browser ? ", browser" : ", no browser"));
-        builder.show();
+                + (idFilled || bundleFilled || mapsFilled ? "" : " none") + (browser ? ", browser" : ", no browser")
+                + ", " + layout.describe(views));
+        layout.apply(builder.show());
     }
 
-    private static boolean hasBrowser(Context context, Intent view) {
+    static boolean hasBrowser(Context context, Intent view) {
         try {
             return view.resolveActivity(context.getPackageManager()) != null;
         } catch (RuntimeException error) {
@@ -478,18 +604,23 @@ public final class ReportPatch {
         }
     }
 
-    private static void openLink(Activity host, Intent view, boolean thai) {
+    /** From a dialog with a QR code of the same link. */
+    static void openLink(Activity host, Intent view, boolean thai) {
+        openLink(host, view, thai ? "เปิดเบราว์เซอร์ไม่ได้ ใช้ QR code แทน" : "No browser opened it. Scan the QR code instead.");
+    }
+
+    /** [failed]: what to say when nothing opens the link. */
+    static void openLink(Activity host, Intent view, String failed) {
         try {
             host.startActivity(view);
         } catch (RuntimeException error) {
             ReportLog.w(TAG, "link not opened", error);
-            Toast.makeText(host, thai ? "เปิดเบราว์เซอร์ไม่ได้ ใช้ QR code แทน" : "No browser opened it. Scan the QR code instead.",
-                    Toast.LENGTH_LONG).show();
+            Toast.makeText(host, failed, Toast.LENGTH_LONG).show();
         }
     }
 
     // Black on white with the four-module quiet zone, whole pixels per module and no density scaling, so it stays sharp.
-    private static Bitmap qrBitmap(QrCode code, int maxSide) {
+    static Bitmap qrBitmap(QrCode code, int maxSide) {
         int modules = code.size + 8, scale = Math.max(1, maxSide / modules), side = modules * scale;
         int[] pixels = new int[side * side];
         Arrays.fill(pixels, Color.WHITE);
@@ -507,6 +638,55 @@ public final class ReportPatch {
         return bitmap;
     }
 
+    /**
+     * A QR dialog's width and layout, from the window's width rather than the screen's orientation: a half screen is
+     * still "landscape", but Maps gives a dialog there only about 320 dp, which left the text beside the code a few
+     * letters wide (before 0.1.8). The width is the window's less 16 dp a side, at most 672 dp (840 px at Maps Car's
+     * 200 dpi, the dialog's width on the full screen), so a half screen gets the full-screen layout. The code sits beside
+     * the text only when 280 dp of text fit next to it; else it goes above the text, no wider than the dialog's inside.
+     */
+    static final class QrLayout {
+        final int width, qrSide;
+        final boolean sideBySide;
+
+        private QrLayout(int width, int qrSide, boolean sideBySide) {
+            this.width = width;
+            this.qrSide = qrSide;
+            this.sideBySide = sideBySide;
+        }
+
+        /** For a code of at most [wantedQr] px. */
+        static QrLayout of(Activity host, Views views, int wantedQr) {
+            int window = 0;
+            try {
+                window = host.getWindow().getDecorView().getWidth();
+            } catch (RuntimeException error) {
+                ReportLog.w(TAG, "window width unreadable", error);
+            }
+            if (window <= 0) window = host.getResources().getDisplayMetrics().widthPixels;
+            int width = Math.max(Math.min(window - views.px(32), views.px(672)), Math.min(window, views.px(280)));
+            // 24 dp of padding a side, 24 dp between the code and the text, 280 dp of text.
+            boolean side = width >= wantedQr + views.px(24 + 24 + 24 + 280);
+            int qr = side ? wantedQr : Math.max(views.px(120), Math.min(wantedQr, width - views.px(48)));
+            return new QrLayout(width, qr, side);
+        }
+
+        /** After show(): the dialog's window takes the width. */
+        void apply(M3.Dialog dialog) {
+            try {
+                Window window = dialog.getWindow();
+                if (window != null) window.setLayout(width, ViewGroup.LayoutParams.WRAP_CONTENT);
+            } catch (RuntimeException error) {
+                ReportLog.w(TAG, "dialog width not set", error);
+            }
+        }
+
+        /** For the log: "672 dp, side by side" and the like. */
+        String describe(Views views) {
+            return Math.round(width / (views.px(100) / 100f)) + " dp, " + (sideBySide ? "side by side" : "code above the text");
+        }
+    }
+
     // The feature switches. They apply when the app starts again, so the screen restarts it.
     private static void addFeatures(Activity host, Views views, LinearLayout content, boolean thai) {
         content.addView(views.divider());
@@ -518,10 +698,9 @@ public final class ReportPatch {
                 ? (thai ? "Safe mode ปิดทุกฟีเจอร์อยู่ เลือกฟีเจอร์ที่จะเปิด แล้วเริ่มแอปใหม่ ถ้าเด้งอีก 2 ครั้งใน 10 นาที safe mode จะกลับมา"
                 : "Safe mode has turned every feature off. Choose the ones to turn on, then restart the app. "
                 + "Two more crashes within 10 minutes bring safe mode back.")
-                : (thai ? "ปิดฟีเจอร์ที่สงสัยว่าทำให้เกิดปัญหา แล้วเริ่มแอปใหม่ ส่วนหลัก (MicroG-RE, Android 10, รายงานปัญหา) เปิดอยู่เสมอ"
-                : "Turn off a feature you suspect, then restart the app. The core (MicroG-RE, Android 10 support, "
-                + "this report) is always on.")));
-        List<Switch> switches = new ArrayList<>();
+                : (thai ? "ปิดฟีเจอร์ที่สงสัย แล้วกดเริ่มแอปใหม่ด้านล่าง"
+                : "Turn off a feature you suspect, then restart the app below.")));
+        List<M3.Switch> switches = new ArrayList<>();
         for (String feature : SafeMode.FEATURES) {
             if (!SafeMode.included(feature)) continue;
             LinearLayout row = views.horizontal();
@@ -535,7 +714,7 @@ public final class ReportPatch {
             texts.addView(title);
             texts.addView(sub);
             row.addView(texts, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
-            Switch toggle = new Switch(views.themed);
+            M3.Switch toggle = views.toggle();
             toggle.setTag(feature);
             // In safe mode every feature is off, and the switches show that; the user turns on the ones to try.
             Boolean pending = pendingSwitches.get(feature);
@@ -548,14 +727,14 @@ public final class ReportPatch {
         }
         TextView allOn = views.action(thai ? "เลือกเปิดทุกฟีเจอร์" : "Select all features");
         allOn.setOnClickListener(view -> {
-            for (Switch toggle : switches) toggle.setChecked(true);
+            for (M3.Switch toggle : switches) toggle.setChecked(true);
         });
         content.addView(allOn);
         TextView restart = views.action(thai ? "เริ่มแอปใหม่ด้วยฟีเจอร์ที่เลือก" : "Restart the app with these features");
         restart.setOnClickListener(view -> {
             Map<String, Boolean> chosen = new HashMap<>();
-            for (Switch toggle : switches) chosen.put((String) toggle.getTag(), toggle.isChecked());
-            new AlertDialog.Builder(host)
+            for (M3.Switch toggle : switches) chosen.put((String) toggle.getTag(), toggle.isChecked());
+            new M3.Builder(host)
                     .setTitle(thai ? "เริ่มแอปใหม่?" : "Restart the app?")
                     .setMessage(thai ? "แอปจะปิดแล้วเปิดใหม่ด้วยฟีเจอร์ที่เลือก การนำทางที่กำลังทำงานจะหยุด"
                             : "The app closes and opens again with the chosen features. Active navigation stops.")
@@ -575,13 +754,40 @@ public final class ReportPatch {
 
     private static String featureName(String feature, boolean thai) {
         switch (feature) {
-            case SafeMode.UI_DENSITY: return thai ? "ขนาดการแสดงผล (UI density)" : "UI density";
-            case SafeMode.DRIVER_SIDE: return thai ? "ฝั่งพวงมาลัย (Driver side)" : "Driver side";
+            case SafeMode.UI_DENSITY: return thai ? "ขนาดการแสดงผล" : "Display size";
+            case SafeMode.LANGUAGE: return thai ? "ภาษา" : "Language";
+            case SafeMode.DRIVER_SIDE: return thai ? "ฝั่งพวงมาลัย" : "Driver side";
+            case SafeMode.COLOR_SCHEME: return thai ? "สีกลางวัน/กลางคืน" : "Day/night colors";
+            case SafeMode.CLUSTER_SATELLITE: return thai ? "ดาวเทียมบนแผนที่หน้าปัด" : "Satellite on the cluster map";
             case SafeMode.BUILDINGS_3D: return thai ? "อาคาร 3 มิติ (3D buildings)" : "3D buildings";
-            case SafeMode.BYD_BATTERY: return thai ? "แบตเตอรี่รถ BYD (EV)" : "BYD battery (EV)";
-            case SafeMode.SEND_TO_CAR: return "Send to car";
+            case SafeMode.SPEED_LIMITS: return thai ? "ป้ายจำกัดความเร็ว" : "Speed limits";
+            case SafeMode.HOME_WORK: return thai ? "ปุ่มบ้านและที่ทำงาน" : "Home and Work shortcuts";
+            case SafeMode.SEARCH_CARD_COLLAPSED: return thai ? "การ์ดค้นหาเริ่มแบบย่อ" : "Search card starts collapsed";
+            case SafeMode.ZOOM_BUTTONS: return thai ? "ซ่อนปุ่มซูม" : "Hide zoom buttons";
+            case SafeMode.VEHICLE_ICON: return thai ? "ไอคอนรถ" : "Vehicle icon";
+            case SafeMode.TRAFFIC_DELAY: return thai ? "เวลาที่รถติดเพิ่มและแถบการเดินทาง" : "Traffic delay and trip bar";
+            case SafeMode.FLOATING_MAPS: return thai ? "หน้าต่างลอย" : "Floating window";
+            case SafeMode.HUD_CLUSTER: return thai ? "HUD และหน้าปัดรถ" : "HUD and instrument cluster";
+            case SafeMode.BYD_BATTERY: return thai ? "แบตเตอรี่ BYD" : "BYD battery";
+            case SafeMode.DC_CHARGING: return thai ? "เวลาชาร์จ DC ตามรถ" : "DC charging times for this car";
+            case SafeMode.ARRIVAL_BAND: return thai ? "เลขแบตตอนถึงไม่แกว่ง" : "Steady battery on arrival";
+            case SafeMode.BATTERY_ICON: return thai ? "ไอคอนแบตเตอรี่" : "Battery icon";
+            case SafeMode.CHARGING_DETAILS: return thai ? "เครือข่ายและข้อมูลตู้ชาร์จ" : "Charging networks and station details";
+            case SafeMode.SEND_TO_CAR: return thai ? "ส่งไปยังรถ" : "Send to car";
+            case SafeMode.MAPS_ACCOUNT: return thai ? "เลือกบัญชี Google" : "Google account switch";
             case SafeMode.LOCATION_LOCKOUT_DELAY: return thai ? "แก้ตำแหน่งกะพริบของ BYD" : "BYD location flicker fix";
+            case SafeMode.GPS_INTERVAL: return thai ? "ขอ GPS ทุก 500 ms บน BYD" : "BYD GPS interval";
+            case SafeMode.MOTION_SENSORS: return thai ? "เซนเซอร์การเคลื่อนที่ของ BYD" : "BYD motion sensors";
+            case SafeMode.WHEEL_SPEED: return thai ? "ความเร็วรถ BYD ให้ Maps" : "BYD speed for Maps";
+            case SafeMode.SMOOTH_ARROW: return thai ? "ลูกศรไม่กระตุกถอยหลัง" : "Smooth arrow";
+            case SafeMode.EVEN_MOTION: return thai ? "แผนที่ขยับสม่ำเสมอ" : "Even map motion";
+            case SafeMode.STUCK_POSITION: return thai ? "แก้ตำแหน่งค้างผิดที่" : "Stuck position fix";
+            case SafeMode.TUNNEL_ARROW: return thai ? "ลูกศรปกติในอุโมงค์" : "Tunnel arrow";
+            case SafeMode.TUNNEL_RHYTHM: return thai ? "ตำแหน่งทุกวินาทีในอุโมงค์" : "Tunnel rhythm";
+            case SafeMode.PIPELINE_PRIORITY: return thai ? "ให้ตำแหน่งได้ CPU ก่อน" : "Position priority";
+            case SafeMode.LOCATION_KEEPER: return thai ? "ตำแหน่งเมื่อแอปอื่นบัง Maps" : "Location in the background";
             case SafeMode.BYD_NAVIGATION_VOLUME: return thai ? "ระดับเสียงนำทางของ BYD" : "BYD navigation volume";
+            case SafeMode.NAVIGATION_SPEECH: return thai ? "เสียงนำทางจากเครื่องในรถ (TTS)" : "Navigation speech (head unit voice)";
             case SafeMode.TTS_WARMUP: return thai ? "เตรียมเสียงนำทางล่วงหน้า (TTS)" : "Voice guidance warm-up (TTS)";
             case SafeMode.WINDOW_REFRESH: return thai ? "ปรับเลย์เอาต์เมื่อแบ่งจอ" : "Split-screen layout refresh";
             default: return thai ? "แถวเสริมใน Settings" : "Extra rows in Settings";
@@ -591,12 +797,39 @@ public final class ReportPatch {
     private static String featureOff(String feature, boolean thai) {
         switch (feature) {
             case SafeMode.UI_DENSITY: return thai ? "ใช้ขนาดของระบบ" : "the system density";
-            case SafeMode.DRIVER_SIDE: return thai ? "Maps เลือกฝั่งการ์ดเอง (บน DiLink 3 อยู่ซ้าย)" : "Maps picks the cards' side (left on DiLink 3)";
+            case SafeMode.LANGUAGE: return thai ? "ใช้ภาษาของระบบ" : "the system language";
+            case SafeMode.DRIVER_SIDE: return thai ? "Maps เลือกฝั่งการ์ดเอง" : "Maps picks the cards' side";
+            case SafeMode.COLOR_SCHEME: return thai ? "ใช้สีของ Maps" : "Maps' colors";
+            case SafeMode.CLUSTER_SATELLITE: return thai ? "แผนที่หน้าปัดไม่แสดงดาวเทียม" : "no satellite on the cluster map";
             case SafeMode.BUILDINGS_3D: return thai ? "ชั้นแผนที่ไม่มีอาคาร 3 มิติ" : "no 3D buildings in the map layers";
+            case SafeMode.SPEED_LIMITS: return thai ? "ป้ายจำกัดความเร็วขึ้นเฉพาะตอนนำทาง หรือที่ Google เปิดให้" : "the speed limit shows only in guidance or where Google turns it on";
+            case SafeMode.HOME_WORK: return thai ? "ไอคอนใต้ช่องค้นหาเป็นหมวดของ Maps" : "the icons under the search box are Maps' categories";
+            case SafeMode.SEARCH_CARD_COLLAPSED: return thai ? "การ์ดค้นหาเปิดแบบเต็ม" : "the search card opens expanded";
+            case SafeMode.ZOOM_BUTTONS: return thai ? "ปุ่มซูม + และ − แสดงข้างแผนที่" : "the + and − zoom buttons show beside the map";
+            case SafeMode.VEHICLE_ICON: return thai ? "แผนที่ใช้ลูกศรเสมอ" : "the map always shows the arrow";
+            case SafeMode.TRAFFIC_DELAY: return thai ? "ไม่มี (+N นาที) หลังเวลาเดินทาง แถบการเดินทาง และสีจุดรอบนเส้นนำทาง" : "no (+N min) after the travel time, trip bar or waits on the route line";
+            case SafeMode.FLOATING_MAPS: return thai ? "ไม่มีหน้าต่าง Maps เมื่อแอปอื่นบัง" : "no Maps window when another app covers Maps";
+            case SafeMode.HUD_CLUSTER: return thai ? "HUD และหน้าปัดรถไม่แสดงการนำทางของ Maps" : "no Maps guidance on the HUD and the instrument cluster";
             case SafeMode.BYD_BATTERY: return thai ? "ไม่ส่งแบตเตอรี่ให้ Maps ไม่มีหน้าจอ EV" : "no battery for Maps, no EV screens";
+            case SafeMode.DC_CHARGING: return thai ? "Maps คิดเวลาชาร์จแบบเดิม ไม่เรียนรู้การชาร์จ DC" : "Maps times charging stops as before, no DC charge is learned";
+            case SafeMode.ARRIVAL_BAND: return thai ? "เลขแบตตอนถึงขยับตาม Maps ทุกครั้งเหมือนเดิม" : "the battery on arrival moves with every Maps estimate, as before";
+            case SafeMode.BATTERY_ICON: return thai ? "แบตเมื่อไปถึงแสดงด้วยไอคอนของ Maps และไม่มีความเร็วบนแผนที่" : "the battery on arrival shows Maps' icon and the map shows no speed";
+            case SafeMode.CHARGING_DETAILS: return thai ? "ตู้ชาร์จแสดงเท่าที่ Google เปิดให้รถคันนี้" : "charging stations show only what Google turns on for this car";
             case SafeMode.SEND_TO_CAR: return thai ? "รับทริปจากมือถือไม่ได้ และมือถือเห็นชื่อรถของ Maps" : "trips from the phone do not arrive, and phone Maps shows Maps' car name";
-            case SafeMode.LOCATION_LOCKOUT_DELAY: return thai ? "หน้าจอตำแหน่งปิดกะพริบเมื่อ GPS ของ BYD หลุด" : "the location lockout flashes when BYD's GPS drops";
+            case SafeMode.MAPS_ACCOUNT: return thai ? "Maps ใช้บัญชีแรกใน Morphe MicroG" : "Maps uses the first account in Morphe MicroG";
+            case SafeMode.LOCATION_LOCKOUT_DELAY: return thai ? "หน้าจอตำแหน่งปิดกะพริบเมื่อ GPS หลุด" : "the location lockout flashes when GPS drops";
+            case SafeMode.GPS_INTERVAL: return thai ? "Maps ขอ GPS ทุก 100 ms" : "Maps asks for GPS every 100 ms";
+            case SafeMode.MOTION_SENSORS: return thai ? "Maps ไม่ใช้เซนเซอร์การเคลื่อนที่ของรถ" : "Maps uses none of the car's motion sensors";
+            case SafeMode.WHEEL_SPEED: return thai ? "Maps ไม่ได้รับความเร็วจากรถ" : "Maps gets no speed from the car";
+            case SafeMode.SMOOTH_ARROW: return thai ? "ลูกศรอาจกระตุกถอยหลังเมื่อตำแหน่งมาช้า" : "the arrow may jump back when positions arrive late";
+            case SafeMode.EVEN_MOTION: return thai ? "แผนที่อาจขยับไม่สม่ำเสมอ" : "the map may move less evenly";
+            case SafeMode.STUCK_POSITION: return thai ? "ตอนจอด ตำแหน่งอาจค้างอยู่ที่เก่าจนกว่าจะเปิด Maps ใหม่" : "parked, the position may stay at an old place until Maps is reopened";
+            case SafeMode.TUNNEL_ARROW: return thai ? "ในอุโมงค์ลูกศรเป็นสีเทาและ Maps ค้นหา GPS" : "in tunnels the arrow turns grey and Maps searches for GPS";
+            case SafeMode.TUNNEL_RHYTHM: return thai ? "ในอุโมงค์ลูกศรขยับทุก 1.5–2 วินาที" : "in tunnels the arrow moves every 1.5-2 s";
+            case SafeMode.PIPELINE_PRIORITY: return thai ? "ลูกศรอาจช้ากว่ารถเมื่อเครื่องทำงานหนัก" : "the arrow may fall behind the car on a busy head unit";
+            case SafeMode.LOCATION_KEEPER: return thai ? "GPS อาจหยุดเมื่อแอปอื่นบัง Maps" : "GPS may stop while another app covers Maps";
             case SafeMode.BYD_NAVIGATION_VOLUME: return thai ? "เสียงนำทางใช้ระดับเสียงเพลง" : "voice guidance follows the media volume";
+            case SafeMode.NAVIGATION_SPEECH: return thai ? "ถ้าเสียงออนไลน์ของ Google ใช้ไม่ได้ อาจไม่มีชื่อถนน" : "without Google's online voice, street names may be missing";
             case SafeMode.TTS_WARMUP: return thai ? "เสียงนำทางแรกอาจเป็นเสียงสำรอง" : "the first prompt may use the canned voice";
             case SafeMode.WINDOW_REFRESH: return thai ? "การ์ดอาจใหญ่เกินหลังแบ่งจอ" : "cards may stay too large after a split-screen change";
             default: return thai ? "Settings ของ Maps ไม่มีแถวเสริม" : "Maps' Settings without the extra rows";
@@ -622,8 +855,14 @@ public final class ReportPatch {
         }
     }
 
+    // A time on this screen: "6 Nov 13:40", Thai month names in Thai. From the language in use, not the process's
+    // default locale, which a configuration change in this process sets back to the system's.
+    private static SimpleDateFormat localFormat(boolean thai) {
+        return new SimpleDateFormat("d MMM HH:mm", thai ? new Locale("th", "TH") : Locale.UK);
+    }
+
     private static String entryDetails(ReportStore.Entry entry, boolean thai) {
-        SimpleDateFormat local = new SimpleDateFormat("d MMM HH:mm", Locale.getDefault());
+        SimpleDateFormat local = localFormat(thai);
         String text = (thai ? "สร้าง " : "Made ") + local.format(new Date(entry.created));
         long expires = ReportBuilder.parseUtc(entry.expiresAt);
         if (ReportStore.SENT.equals(entry.state) && expires != Long.MAX_VALUE) {
@@ -634,7 +873,8 @@ public final class ReportPatch {
 
     private static void confirmDelete(Activity host, ReportStore.Entry entry, boolean thai, Runnable refresh) {
         boolean sent = ReportStore.SENT.equals(entry.state);
-        new AlertDialog.Builder(host)
+        new M3.Builder(host)
+                .setDestructive()
                 .setTitle(thai ? "ลบรายงาน?" : "Delete the report?")
                 .setMessage(sent
                         ? (thai ? "ลบรายงาน " + entry.id + " จากเซิร์ฟเวอร์และจากรายการนี้" : "Deletes report " + entry.id + " from the server and this list.")
@@ -656,25 +896,33 @@ public final class ReportPatch {
         boolean thai = UiDensityPatch.isThai(host);
         // The report screen is not Maps' window: the window state comes from the main process (ReportBuilder).
         ReportBuilder.Screen screen = new ReportBuilder.Screen();
-        AlertDialog progress = new AlertDialog.Builder(host)
+        M3.Dialog progress = new M3.Builder(host)
                 .setTitle(getSettingsTitle(host))
                 .setMessage(thai ? "กำลังรวบรวมข้อมูล…" : "Collecting the report…")
                 .setNegativeButton(thai ? "ยกเลิก" : "Cancel", null)
                 .show();
         Context app = host.getApplicationContext();
         Utils.runOnBackgroundThread(() -> {
+            // The server first: a version it refuses gets "Update first" before the user writes anything.
+            String update = ReportUploader.updateBeforeReport();
             ReportBuilder.Draft built = null;
             Throwable failure = null;
-            try {
-                built = ReportBuilder.build(app, screen);
-            } catch (Throwable error) {
-                failure = error;
+            if (update == null) {
+                try {
+                    built = ReportBuilder.build(app, screen);
+                } catch (Throwable error) {
+                    failure = error;
+                }
             }
             ReportBuilder.Draft draft = built;
             Throwable error = failure;
             host.runOnUiThread(() -> {
                 if (!progress.isShowing() || host.isFinishing() || host.isDestroyed()) return;
                 progress.dismiss();
+                if (update != null) {
+                    showUpdateFirst(host, update, thai);
+                    return;
+                }
                 if (draft == null) {
                     ReportLog.w(TAG, "report not built", error);
                     message(host, thai ? "สร้างรายงานไม่ได้ ลองอีกครั้ง" : "The report could not be made. Try again.");
@@ -686,12 +934,28 @@ public final class ReportPatch {
     }
 
     private static void showPreview(Activity host, ReportBuilder.Draft draft, boolean thai) {
-        AlertDialog.Builder builder = new AlertDialog.Builder(host).setTitle(thai ? "ตรวจรายงานก่อนส่ง" : "Review the report");
+        M3.Builder builder = new M3.Builder(host).setTitle(thai ? "ตรวจรายงานก่อนส่ง" : "Review the report");
         Views views = new Views(builder.getContext());
         LinearLayout content = views.vertical();
         content.setPadding(0, views.px(4), 0, views.px(8));
         ScrollView root = new ScrollView(views.themed);
         root.addView(content);
+        // The comment first: it is the one thing only the user can add. The container takes the first focus, so the
+        // keyboard stays down until the box is tapped.
+        content.setFocusableInTouchMode(true);
+        EditText comment = new EditText(views.themed);
+        // An outlined M3 field; the text 16 sp, as the screen's paragraphs.
+        M3.field(comment, views.colors);
+        comment.setTextSize(TypedValue.COMPLEX_UNIT_SP, 16);
+        comment.setGravity(Gravity.TOP | Gravity.START);
+        comment.setHint(thai ? "อธิบายปัญหา (ไม่บังคับ) เช่น ทำอะไรอยู่ เกิดอะไรขึ้น ตอนกี่โมง" : "What happened, and when? (optional)");
+        comment.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_MULTI_LINE | InputType.TYPE_TEXT_FLAG_CAP_SENTENCES);
+        comment.setMinLines(2);
+        comment.setMaxLines(6);
+        comment.setFilters(new InputFilter[]{new InputFilter.LengthFilter(ReportBuilder.MAX_COMMENT_CHARS)});
+        LinearLayout.LayoutParams commentLayout = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        commentLayout.setMargins(views.px(24), views.px(8), views.px(24), views.px(4));
+        content.addView(comment, commentLayout);
 
         TextView summary = views.paragraph("");
         summary.setText(summary(draft.report, thai));
@@ -756,16 +1020,6 @@ public final class ReportPatch {
 
         content.addView(views.paragraph(redactionText(draft.redactor.counts(), thai)));
 
-        EditText comment = new EditText(views.themed);
-        comment.setHint(thai ? "อธิบายปัญหา (ไม่บังคับ) เช่น ทำอะไรอยู่ เกิดอะไรขึ้น" : "What happened? (optional)");
-        comment.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_MULTI_LINE | InputType.TYPE_TEXT_FLAG_CAP_SENTENCES);
-        comment.setMinLines(2);
-        comment.setMaxLines(6);
-        comment.setFilters(new InputFilter[]{new InputFilter.LengthFilter(ReportBuilder.MAX_COMMENT_CHARS)});
-        LinearLayout.LayoutParams commentLayout = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        commentLayout.setMargins(views.px(20), views.px(8), views.px(20), views.px(4));
-        content.addView(comment, commentLayout);
-
         content.addView(views.divider());
         content.addView(views.paragraph(consentText(host, thai)));
 
@@ -773,13 +1027,13 @@ public final class ReportPatch {
                 .setPositiveButton(thai ? "ส่ง" : "Send", null)
                 .setNegativeButton(thai ? "ยกเลิก" : "Cancel", null)
                 .setNeutralButton(thai ? "ดูข้อมูลทั้งหมด" : "View all data", null);
-        AlertDialog dialog = builder.create();
+        M3.Dialog dialog = builder.create();
         dialog.setOnShowListener(shown -> {
             // These buttons keep the preview open.
-            dialog.getButton(AlertDialog.BUTTON_NEUTRAL).setOnClickListener(view -> showLines(host, thai
+            dialog.getButton(M3.Dialog.BUTTON_NEUTRAL).setOnClickListener(view -> showLines(host, thai
                     ? "ข้อมูลที่จะส่ง (ข้อความและการยินยอมเพิ่มตอนกดส่ง)" : "Data to send (comment and consent added at Send)",
                     jsonLines(draft.report), thai));
-            Button send = dialog.getButton(AlertDialog.BUTTON_POSITIVE);
+            Button send = dialog.getButton(M3.Dialog.BUTTON_POSITIVE);
             send.setOnClickListener(view -> send(host, dialog, send, draft, comment.getText().toString(), thai));
         });
         dialog.show();
@@ -794,10 +1048,12 @@ public final class ReportPatch {
                 + " · Android " + device.optString("android_release"));
         line(text, thai ? "รถ BYD" : "BYD car", byd == null ? (thai ? "ไม่ใช่รถ BYD" : "not a BYD")
                 : byd.isNull("model_id") ? (thai ? "อ่านรหัสรุ่นไม่ได้" : "model id unreadable")
-                : (thai ? "รหัสรุ่น " : "model id ") + byd.optInt("model_id") + (byd.optBoolean("tested_model")
-                ? (thai ? " · ทดสอบแล้ว" : " · tested") : (thai ? " · ยังไม่ได้ทดสอบ" : " · untested")));
+                : (thai ? "รหัสรุ่น " : "model id ") + byd.optInt("model_id") + ("tested".equals(byd.optString("model_support"))
+                ? (thai ? " · ทดสอบแล้ว" : " · tested") : "reported".equals(byd.optString("model_support"))
+                ? (thai ? " · มีรายงานว่าใช้ได้" : " · reported working") : (thai ? " · ยังไม่ได้ทดสอบ" : " · untested")));
         String batteryText = report.isNull("battery") ? "–"
                 : !battery.optBoolean("enabled") ? (thai ? "ปิด" : "off")
+                : object(battery, "hybrid").optBoolean("on") ? (thai ? "เปิด · รถไฮบริด แสดงเฉพาะระดับ" : "on · hybrid, levels only")
                 : !battery.optBoolean("active") ? (thai ? "เปิด · ไม่พบระบบรถ BYD" : "on · no BYD vehicle system")
                 : battery.isNull("soc") ? (thai ? "เปิด · รอข้อมูล" : "on · waiting for data")
                 : String.format(Locale.ROOT, thai ? "เปิด · แบต %.0f%%" : "on · battery %.0f%%", battery.optDouble("soc"));
@@ -846,8 +1102,13 @@ public final class ReportPatch {
     }
 
     /**
-     * The consent text, version 6: version 5 without the app's name, which a patch option now sets: "the
-     * app", the patch developer, Google Maps as the other app, and the report screen's actual name.
+     * The consent text, version 12: version 11 plus the fuel level and range and what the car runs on. Version 11: version
+     * 10 plus the older MicroG-RE among the other apps. Version 10: version 9 plus the features Google turns on or off in Maps. Version 9: version 8 plus the setup state for Send to car (battery optimization of the app
+     * and MicroG-RE, the push token count and the newest one's age, the network type and whether it reaches the
+     * internet, the boot and sleep time). Version 8: version 7
+     * (headlight state) plus the BYD battery's drive summaries and Maps'
+     * battery-on-arrival forecasts. Version 6 dropped the app's name, which a patch option now sets: "the app", the
+     * patch developer, Google Maps as the other app, and the report screen's actual name.
      */
     private static CharSequence consentText(Context context, boolean thai) {
         SpannableStringBuilder text = new SpannableStringBuilder();
@@ -856,8 +1117,13 @@ public final class ReportPatch {
         text.setSpan(new StyleSpan(Typeface.BOLD), 0, heading.length(), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
         text.append('\n').append(thai
                 ? "ข้อมูลที่ส่ง: รุ่นแอปและแพตช์ รุ่นอุปกรณ์และ Android ขนาด memory page ระบบรถของเครื่อง (Android Automotive,"
-                + " SDK ของรถ, system library) รหัสรุ่นและเวอร์ชันซอฟต์แวร์ของรถ BYD สถานะ BYD battery และหน้าจอ"
-                + " การตั้งค่าฟีเจอร์เสริม แอปที่อาจรบกวน (Google Maps, Google Play services) บันทึกการทำงานของแอป"
+                + " SDK ของรถ, system library) รหัสรุ่นและเวอร์ชันซอฟต์แวร์ของรถ BYD สถานะ BYD battery พร้อมสรุปการขับ (เวลา ระยะทาง ความเร็ว พลังงาน อุณหภูมิ ทางขึ้นลง)"
+                + " ค่าแบตเมื่อถึงที่ Maps ทำนายระหว่างนำทาง (พร้อมระยะทางและเวลาที่เหลือ) สถานะแอร์ กระแส แรงดันและกำลังไฟของแบต และสัดส่วนพลังงานของทริปจากรถ"
+                + " ระดับน้ำมันและระยะที่วิ่งได้ด้วยน้ำมัน ชนิดพลังงานของรถ (ไฟฟ้า ไฮบริด หรือน้ำมัน)"
+                + " ไฟหน้า และหน้าจอ"
+                + " การตั้งค่าฟีเจอร์เสริม ฟีเจอร์ของ Maps ที่ Google เปิดหรือปิดไว้ แอปที่อาจรบกวน (Google Maps, Google Play services, MicroG-RE ตัวเก่า)"
+                + " การยกเว้นการประหยัดแบตของแอปและ Morphe MicroG จำนวน push token ของแอปและอายุของอันล่าสุด (ไม่ส่งตัว token)"
+                + " ประเภทเครือข่ายและการเข้าถึงอินเทอร์เน็ต (ไม่มีชื่อ Wi-Fi หรือ IP) เวลาบูตและเวลาที่เครื่องหลับ บันทึกการทำงานของแอป"
                 + " ย้อนหลังไม่เกิน 3 วัน บรรทัดคำเตือนและข้อผิดพลาดใน log ระบบของ process หลักของแอป (รวมของโค้ด Maps"
                 + " ของ Google แม้ไม่ crash) ไฟล์ crash (ถ้ามี) พร้อมบรรทัดแบบเดียวกันของ process ที่ crash เหตุที่ process ของแอป"
                 + " ปิดครั้งล่าสุด (Android 11 ขึ้นไป) และข้อความที่คุณพิมพ์\n"
@@ -867,9 +1133,14 @@ public final class ReportPatch {
                 + "ลบรายงานได้ทุกเมื่อที่ " + reportPlace(context, true) + " หรือแจ้งรหัสรายงานที่ GitHub Issues ของโปรเจกต์\n"
                 + "กด \"ส่ง\" เพื่อยินยอม"
                 : "Sent: app and patch versions, device and Android version, memory page size, the car platform (Android"
-                + " Automotive, car SDKs, system libraries), BYD model id and head unit software version, BYD battery and"
-                + " window state, the extra features' settings, other apps that may interfere (Google Maps, Google Play"
-                + " services), the app's own logs from the last 3 days at most, the warning and error lines the app's main"
+                + " Automotive, car SDKs, system libraries), BYD model id and head unit software version, BYD battery"
+                + " with drive summaries (times, distance, speeds, energy, temperatures, climb), Maps' battery-on-arrival forecasts"
+                + " (with the distance and time left), A/C state, battery current, voltage and power, and the car's split of the trip energy,"
+                + " the fuel level and range, what the car runs on (electric, hybrid or fuel),"
+                + " headlight and window state, the extra features' settings, which Maps features Google turned on or off, other apps that may interfere (Google Maps, Google Play"
+                + " services, the older MicroG-RE), whether the app and Morphe MicroG are exempt from battery optimization, how many push tokens the app"
+                + " holds and how old the newest is (not the tokens), the network type and whether it reaches the internet (no"
+                + " Wi-Fi name or IP address), when the head unit booted and how long it slept, the app's own logs from the last 3 days at most, the warning and error lines the app's main"
                 + " process wrote to the system log (Google's Maps code included, even without a crash), crash files (if"
                 + " any) with the same lines from the crashed process, why the app's processes last closed (Android 11"
                 + " and newer), and your"
@@ -885,7 +1156,7 @@ public final class ReportPatch {
     }
 
     // Send: the final body off the main thread, then the queue and the status.
-    private static void send(Activity host, AlertDialog preview, Button button, ReportBuilder.Draft draft, String comment, boolean thai) {
+    private static void send(Activity host, M3.Dialog preview, Button button, ReportBuilder.Draft draft, String comment, boolean thai) {
         button.setEnabled(false);
         Context app = host.getApplicationContext();
         Utils.runOnBackgroundThread(() -> {
@@ -924,9 +1195,9 @@ public final class ReportPatch {
         });
     }
 
-    // Sending, then the report ID in large text and a button for the QR code of an issue with it.
+    // Sending, then the report ID in large text and a button for the QR code of its conversation page.
     private static void showStatus(Activity host, String key, boolean thai) {
-        AlertDialog.Builder builder = new AlertDialog.Builder(host).setTitle(getSettingsTitle(host));
+        M3.Builder builder = new M3.Builder(host).setTitle(getSettingsTitle(host));
         Views views = new Views(builder.getContext());
         LinearLayout content = views.vertical();
         content.setPadding(views.px(24), views.px(8), views.px(24), views.px(8));
@@ -940,18 +1211,18 @@ public final class ReportPatch {
         content.addView(id);
         content.addView(note);
         builder.setView(content).setPositiveButton(thai ? "ปิดหน้าต่าง" : "Close", null)
-                .setNeutralButton(thai ? "QR สำหรับ GitHub" : "GitHub QR code", null);
-        AlertDialog dialog = builder.create();
+                .setNeutralButton(thai ? "QR สำหรับคุยกับผู้พัฒนา" : "QR code to talk", null);
+        M3.Dialog dialog = builder.create();
         // Creates the buttons now, so the QR button is hidden or shown before the first frame.
         dialog.create();
         Context app = host.getApplicationContext();
         // The sent entry with its ID, for the QR button.
         ReportStore.Entry[] sentEntry = new ReportStore.Entry[1];
-        Button qr = dialog.getButton(AlertDialog.BUTTON_NEUTRAL);
+        Button qr = dialog.getButton(M3.Dialog.BUTTON_NEUTRAL);
         // Its own listener keeps the status open under the QR code.
         if (qr != null) qr.setOnClickListener(view -> {
             ReportStore.Entry shown = sentEntry[0];
-            if (shown != null) showGitHub(host, shown.id, shown.patchesVersion, shown.appVersion, thai);
+            if (shown != null) showReportQr(host, shown, thai);
         });
         Runnable refresh = () -> {
             ReportStore.Entry entry = null;
@@ -966,11 +1237,15 @@ public final class ReportPatch {
             } else if (sent) {
                 status.setText(thai ? "ส่งแล้ว · รหัสรายงาน" : "Sent · report ID");
                 id.setText(entry.id);
-                note.setText(thai ? "แจ้งรหัสนี้เมื่อเปิด issue ที่ GitHub หรือกด QR สำหรับ GitHub แล้วสแกนด้วยมือถือ จะได้ issue ที่กรอกรหัสไว้ให้"
-                        + " ดูหรือลบรายงานได้ที่ " + reportPlace(host, true) + " ลบอัตโนมัติใน 14 วัน"
-                        : "Give this ID when you open a GitHub issue, or tap GitHub QR code and scan it with your phone for an"
-                        + " issue with the ID filled in. View or delete it in " + reportPlace(host, false) + "."
-                        + " It is deleted automatically after 14 days.");
+                note.setText(entry.deleteToken != null
+                        ? (thai ? "อยากเล่าเพิ่มหรืออ่านคำตอบของผู้พัฒนา กด QR สำหรับคุยกับผู้พัฒนา แล้วสแกนด้วยมือถือ"
+                        + " รายงานลบอัตโนมัติ 14 วันหลังข้อความล่าสุด"
+                        : "To add details or read the developer's reply, tap QR code to talk and scan it with your phone."
+                        + " The server deletes the report 14 days after its last message.")
+                        : (thai ? "กด QR สำหรับคุยกับผู้พัฒนา แล้วสแกนด้วยมือถือ จะได้ issue ที่ GitHub ที่กรอกรหัสนี้ไว้ให้"
+                        + " รายงานลบอัตโนมัติใน 14 วัน"
+                        : "Tap QR code to talk and scan it with your phone to open a GitHub issue with this ID filled in."
+                        + " The report is deleted automatically after 14 days."));
             } else if (ReportStore.QUEUED.equals(entry.state)) {
                 status.setText(entry.attempts == 0 ? (thai ? "กำลังส่ง…" : "Sending…") : stateText(entry, thai));
                 note.setText(thai ? "แอปส่งเองเมื่อมีอินเทอร์เน็ตขณะเปิดแอปอยู่ ปิดหน้าต่างนี้ได้"
@@ -999,7 +1274,7 @@ public final class ReportPatch {
 
     // A long text, one list row per line, so thousands of lines scroll smoothly.
     private static void showLines(Activity host, String title, List<String> lines, boolean thai) {
-        AlertDialog.Builder builder = new AlertDialog.Builder(host).setTitle(title);
+        M3.Builder builder = new M3.Builder(host).setTitle(title);
         Views views = new Views(builder.getContext());
         ListView list = new ListView(views.themed);
         list.setAdapter(new BaseAdapter() {
@@ -1033,7 +1308,7 @@ public final class ReportPatch {
     }
 
     private static void message(Activity host, String text) {
-        new AlertDialog.Builder(host).setTitle(getSettingsTitle(host)).setMessage(text).setPositiveButton("OK", null).show();
+        new M3.Builder(host).setTitle(getSettingsTitle(host)).setMessage(text).setPositiveButton("OK", null).show();
     }
 
     private static List<String> jsonLines(JSONObject report) {
@@ -1080,24 +1355,26 @@ public final class ReportPatch {
         text.append(value).append('\n');
     }
 
-    /** Views styled from the dialog theme, sized for a head unit at arm's length. */
-    private static final class Views {
+    /**
+     * Views in Material 3 (M3) and Maps' night or day colors, sized for a head unit at arm's length. [primary]
+     * and [secondary] are the text colors, [accent] the scheme's primary.
+     */
+    static final class Views {
         final Context themed;
+        final M3.Colors colors;
         final int primary, secondary, accent;
 
         Views(Context themed) {
             this.themed = themed;
-            primary = color(android.R.attr.textColorPrimary, new TextView(themed).getCurrentTextColor());
-            secondary = color(android.R.attr.textColorSecondary, primary & 0x00FFFFFF | 0xB3 << 24);
-            accent = color(android.R.attr.colorAccent, primary);
+            colors = M3.colors(themed);
+            primary = colors.onSurface;
+            secondary = colors.onSurfaceVariant;
+            accent = colors.primary;
         }
 
-        TextView text(int sp, int color, boolean bold) {
-            TextView view = new TextView(themed);
-            view.setTextSize(TypedValue.COMPLEX_UNIT_SP, sp);
-            view.setTextColor(color);
-            if (bold) view.setTypeface(Typeface.DEFAULT_BOLD);
-            return view;
+        // [medium] is M3's medium weight (the old bold).
+        TextView text(int sp, int color, boolean medium) {
+            return M3.text(themed, sp, color, medium);
         }
 
         TextView paragraph(CharSequence value) {
@@ -1115,20 +1392,21 @@ public final class ReportPatch {
             view.setMinHeight(px(48));
             view.setGravity(Gravity.CENTER_VERTICAL);
             view.setPadding(px(24), 0, px(24), 0);
-            TypedValue ripple = new TypedValue();
-            if (themed.getTheme().resolveAttribute(android.R.attr.selectableItemBackground, ripple, true)) {
-                view.setBackgroundResource(ripple.resourceId);
-            }
+            M3.selectable(view, colors);
             return view;
         }
 
         View divider() {
-            View divider = new View(themed);
-            divider.setBackgroundColor(secondary & 0x00FFFFFF | 0x40 << 24);
+            View divider = M3.divider(themed, colors);
             LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, Math.max(1, px(1)));
-            params.setMargins(px(24), px(8), px(24), px(8));
+            params.setMargins(0, px(8), 0, px(8));
             divider.setLayoutParams(params);
             return divider;
+        }
+
+        /** The M3 switch in these colors. */
+        M3.Switch toggle() {
+            return new M3.Switch(themed, colors);
         }
 
         LinearLayout vertical() {
@@ -1146,18 +1424,6 @@ public final class ReportPatch {
 
         int px(int dp) {
             return (int) TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, dp, themed.getResources().getDisplayMetrics());
-        }
-
-        private int color(int attribute, int fallback) {
-            TypedValue value = new TypedValue();
-            if (!themed.getTheme().resolveAttribute(attribute, value, true)) return fallback;
-            if (value.type >= TypedValue.TYPE_FIRST_COLOR_INT && value.type <= TypedValue.TYPE_LAST_COLOR_INT) return value.data;
-            try {
-                if (value.resourceId != 0) return themed.getColorStateList(value.resourceId).getDefaultColor();
-            } catch (RuntimeException ignored) {
-                // The fallback.
-            }
-            return fallback;
         }
     }
 }

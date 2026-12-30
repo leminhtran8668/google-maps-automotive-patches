@@ -25,11 +25,12 @@ import java.util.logging.Logger
 // client parameters hides that row and keeps the map setup, the renderer and the layer rules flat;
 // Google keeps it off for this app. Every read of that flag passes through Buildings3d.flag, which
 // gives true while the feature is on and Maps' value otherwise. Maps' own layer row and preference
-// then turn the buildings on or off.
+// then turn the buildings on or off. With the flag on, the cluster map would always show them; its
+// layers follow the saved choice instead (ClusterLayersPatch.kt).
 // The flag: Maps' map-layer enums (TRAFFIC, SATELLITE, TERRAIN, THREE_DIMENSIONAL, ...) give the 3D
 // layer constants; the layer rules read one boolean field and, when it is true, add the 3D layer at
 // once (one such method in Maps). The cluster screen's only boolean read must be the same field. Every
-// read of the field (9 in 120003.E) needs a straight-line point after it.
+// read of the field needs a straight-line point after it.
 // Required: a missing anchor, an ambiguity, another number of reads or an unknown layout fails the patch.
 
 private const val BUILDINGS_3D_CLASS = "Lapp/morphe/extension/mapsautomotive/patches/Buildings3d;"
@@ -37,9 +38,9 @@ private val LAYER_NAMES = setOf("TRAFFIC", "SATELLITE", "TERRAIN", "THREE_DIMENS
 private const val LAYER_3D = "THREE_DIMENSIONAL"
 // The cluster screen reads the flag once in onStart; a second anchor for the same field.
 private const val CLUSTER_ACTIVITY = "Lcom/google/android/apps/gmm/car/embedded/auxiliarymap/EmbeddedClusterActivity;"
-// The reads of the flag in 120003.E: map setup (2), renderer (2), layer rules, render config, the
-// layer row, the cluster screen and one more map class.
-private const val FLAG_READS = 9
+// The reads of the flag in 300005.E: map setup (2), renderer (2), layer rules, render config, the
+// layer row (also the map controller's "is3dBuildingsAllowed"), the cluster screen, one more map class and Maps' record of the map's settings for Google.
+private const val FLAG_READS = 10
 // The layer row's title, so the user can turn the buildings off again in Maps.
 private const val LAYER_ROW_TITLE = "CAR_DRAWER_3D_BUILDINGS"
 private val buildingsLogger = Logger.getLogger("app.morphe.patches.mapsautomotive.Buildings3dPatch")
@@ -47,7 +48,8 @@ private val buildingsLogger = Logger.getLogger("app.morphe.patches.mapsautomotiv
 @Suppress("unused")
 val buildings3dPatch = bytecodePatch(
     name = "3D buildings",
-    description = "Adds Maps' own 3D buildings to the map layers. Google hides them in this app.",
+    description = "Adds Maps' own 3D buildings to the map layers. Google hides them in this app. " +
+        "The cluster map shows them only when you turn them on.",
     default = true,
 ) {
     compatibleWith(compatibility)
@@ -55,6 +57,7 @@ val buildings3dPatch = bytecodePatch(
 
     execute {
         useBuildings3d()
+        useSaved3dLayerOnCluster()
         IncludedFeatures.features += "buildings_3d"
     }
 }

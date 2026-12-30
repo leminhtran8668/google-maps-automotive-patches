@@ -23,6 +23,7 @@ import com.android.tools.smali.dexlib2.iface.instruction.RegisterRangeInstructio
 import com.android.tools.smali.dexlib2.iface.reference.FieldReference
 import com.android.tools.smali.dexlib2.iface.reference.MethodReference
 import com.android.tools.smali.dexlib2.iface.reference.StringReference
+import com.android.tools.smali.dexlib2.iface.reference.TypeReference
 import com.android.tools.smali.dexlib2.immutable.reference.ImmutableMethodReference
 import org.w3c.dom.Document
 import org.w3c.dom.Element
@@ -32,7 +33,9 @@ import java.util.logging.Logger
 // car's energy model from an OEM ContentProvider; Maps Car acts as that source. Each hook below calls BydBatteryPatch, which
 // returns the original value unless BYD battery is turned on in Settings on a BYD car and its feature
 // switch is on. All hooks are required: a missing anchor, an ambiguity or an unknown layout fails the patch.
-// The battery on arrival at charging stops and at the destination is part of this patch (ArrivalBatteryHooks.kt).
+// The battery on arrival at charging stops and at the destination is part of this patch (ArrivalBatteryHooks.kt),
+// and so are the battery on the phone (PhoneBatteryHooks.kt), Maps' battery percentages (DisplayCurveHooks.kt) and the
+// first question about a route after a restart (RouteUpdateHooks.kt).
 
 internal const val BYD_BATTERY_CLASS = "Lapp/morphe/extension/mapsautomotive/patches/BydBatteryPatch;"
 private const val ENERGY_PROVIDER_CLASS = "app.morphe.extension.mapsautomotive.patches.BydEnergyModelProvider"
@@ -44,6 +47,8 @@ private const val OEM_ENERGY_AUTHORITY = "google_maps_energy"
 private const val CAR_ENERGY_PERMISSION = "android.car.permission.CAR_ENERGY"
 private const val MVI_START_TRACE = "start MVI listener: "
 private const val OEM_NULL_STREAM = "OEM ContentProvider returned null InputStream"
+private const val FORECAST_SENDER_DUMP = "MviEnergyForecastSenderImpl:"
+private const val EXECUTOR_EXECUTE = "Ljava/util/concurrent/Executor;->execute(Ljava/lang/Runnable;)V"
 private const val STRING = "Ljava/lang/String;"
 private const val URI = "Landroid/net/Uri;"
 private const val INPUT_STREAM = "Ljava/io/InputStream;"
@@ -52,6 +57,10 @@ private const val RESOLVE_PROVIDER =
     "Landroid/content/pm/PackageManager;->resolveContentProvider(Ljava/lang/String;I)Landroid/content/pm/ProviderInfo;"
 private val resolveProviderReference = ImmutableMethodReference(
     BYD_BATTERY_CLASS, "resolveProvider",
+    listOf("Landroid/content/pm/PackageManager;", STRING, "I"), "Landroid/content/pm/ProviderInfo;",
+)
+private val forecastLookupReference = ImmutableMethodReference(
+    BYD_BATTERY_CLASS, "forecastLookup",
     listOf("Landroid/content/pm/PackageManager;", STRING, "I"), "Landroid/content/pm/ProviderInfo;",
 )
 private val bydLogger = Logger.getLogger("app.morphe.patches.mapsautomotive.BydBatteryPatch")
@@ -65,6 +74,10 @@ private val bydBatteryMethods = mapOf(
     "resolveProvider" to (resolveProviderReference.parameterTypes.map { it.toString() } to resolveProviderReference.returnType),
     "ownsEnergyModel" to (listOf(URI) to "Z"),
     "openEnergyModel" to (listOf(URI) to INPUT_STREAM),
+    "forecastListener" to (listOf("Z") to "Z"),
+    "forecastIntercept" to (emptyList<String>() to "Z"),
+    "forecastLookup" to (forecastLookupReference.parameterTypes.map { it.toString() } to forecastLookupReference.returnType),
+    "captureForecast" to (listOf("[B") to "V"),
 )
 
 private fun Instruction.stringValue() = ((this as? ReferenceInstruction)?.reference as? StringReference)?.string
@@ -119,7 +132,7 @@ private fun MutableMethod.filterString(index: Int, register: Int, extensionMetho
 private val bydEnergyProviderPatch = resourcePatch {
     dependsOn(manifestPatch)
     execute {
-        document("AndroidManifest.xml").use { addBydEnergyProvider(it, PATCHED_PACKAGE_NAME) }
+        document("AndroidManifest.xml").use { addBydEnergyProvider(it, APP_PACKAGE_NAME) }
     }
 }
 
@@ -127,8 +140,13 @@ private val bydEnergyProviderPatch = resourcePatch {
 val bydBatteryPatch = bytecodePatch(
     name = "BYD battery (EV)",
     description = "Feeds the BYD battery into Maps' EV routing (battery on arrival, chargers). " +
-        "On by default on the tested BYD Dolphin, off with an \"untested\" notice on other BYD models; a Settings row turns it on or off " +
-        "and sets the battery to arrive with at charging stops and at the destination.",
+        "On by default on DiLink 3 cars with BYD's energy tables, unless the car's own data is too far from the table; off on " +
+        "DiLink 5. A plug-in hybrid on DiLink 3 gets its battery and fuel level only, as Maps can't calculate the battery on " +
+        "arrival for a car that also uses fuel. A Settings row turns it on or off " +
+        "and sets the battery to arrive with at charging stops and at the destination, whether Maps adds charging stops by " +
+        "itself, and the car's fastest DC charging for the charging times (Auto learns it from the car's DC charges). By default Maps also sends the battery " +
+        "percentage and this car's energy model to your Google account, so Google Maps on your phone can show the battery; " +
+        "a switch there turns that off.",
     default = true,
 ) {
     compatibleWith(compatibility)
@@ -141,9 +159,17 @@ val bydBatteryPatch = bytecodePatch(
         redirectEnergyModelListener()
         acceptOwnEnergyProvider()
         readOwnEnergyModel()
+        captureEnergyForecast()
         useArrivalBattery()
+        useChargingStops()
+        usePhoneBattery()
+        useDisplayCurve()
+        holdFirstRouteUpdate()
+        followMapsUnits()
         IncludedFeatures.settingsRows += BYD_BATTERY_CLASS
         IncludedFeatures.features += "byd_battery"
+        IncludedFeatures.features += "dc_charging"
+        IncludedFeatures.features += "arrival_band"
     }
 }
 
@@ -389,6 +415,141 @@ private fun BytecodePatchContext.readOwnEnergyModel() {
         ExternalLabel("morphe_stream_opened", code[open + 2]),
     )
     bydLogger.info("OEM listener read: $read (stream open at $open, uri v$uriRegister, result v$resultRegister)")
+}
+
+// Maps' energy forecast (battery on arrival per stop during guidance) goes to the OEM through a sender that writes
+// content://google_maps_energy/forecast with CAR_ENERGY. Its factory creates the sender and the guidance listener only
+// when its boolean parameter is true (a BEV outside the system user), so DiLink builds no forecast. When BYD battery is on:
+// the factory creates them, and the sender hands each forecast's bytes to the extension and returns before anything is
+// written (BYD's DiCarServer declares google_maps_energy; nothing may reach the car). Without that provider (DiLink 5)
+// the sender's lookup gets a stand-in from the extension, so Maps builds forecasts there too. All three hooks or none:
+// every anchor is checked before any method changes.
+private fun BytecodePatchContext.captureEnergyForecast() {
+    val dumps = mapsMethods { it.hasString(FORECAST_SENDER_DUMP) }
+    val dump = dumps.singleOrNull()
+        ?: throw PatchException("Expected one energy forecast sender dump, found ${dumps.joinToString()}")
+    val sender = classDefByOrNull(dump.definingClass)
+        ?: throw PatchException("Missing energy forecast sender ${dump.definingClass}")
+
+    // The sending method: one parameter (the forecast), CAR_ENERGY checked, the write posted to an executor.
+    val sends = sender.methods.filter {
+        it.implementation != null && it.returnType == "V" && it.parameterTypes.size == 1 &&
+            !AccessFlags.STATIC.isSet(it.accessFlags) && it.hasString(CAR_ENERGY_PERMISSION) &&
+            it.implementation!!.instructions.any { instruction -> memberKey(instruction) == EXECUTOR_EXECUTE }
+    }
+    val send = sends.singleOrNull()
+        ?: throw PatchException("Expected one forecast send in ${sender.type}, found ${sends.joinToString()}")
+    val forecastType = send.parameterTypes.single().toString()
+    val declared = sender.interfaces.mapNotNull { classDefByOrNull(it) }.filter { type ->
+        type.methods.any { it.name == send.name && it.parameterTypes.map { p -> p.toString() } == listOf(forecastType) }
+    }
+    if (declared.size != 1) throw PatchException("${send.name}($forecastType) is not the sender interface's method in ${sender.type}")
+
+    // The serializer: the ()[B method the dump calls on the sender's field of the forecast type.
+    val dumpInstructions = dump.implementation!!.instructions.toList()
+    val serializers = dumpInstructions.indices.mapNotNull { index ->
+        val read = dumpInstructions[index]
+        val field = (read as? ReferenceInstruction)?.reference as? FieldReference
+        val call = dumpInstructions.getOrNull(index + 1)
+        val reference = call?.methodRef()
+        if (read.opcode != Opcode.IGET_OBJECT || field?.definingClass != sender.type || field.type != forecastType ||
+            call?.opcode != Opcode.INVOKE_VIRTUAL || reference == null || reference.returnType != "[B" ||
+            reference.parameterTypes.isNotEmpty() || call.registerList() != listOf((read as OneRegisterInstruction).registerA)
+        ) {
+            null
+        } else {
+            reference
+        }
+    }.distinctBy { "${it.definingClass}->${it.name}" }
+    val serializer = serializers.singleOrNull()
+        ?: throw PatchException("Expected one forecast serializer in $dump, found ${serializers.joinToString()}")
+    var type = classDefByOrNull(forecastType)
+    while (type != null && type.type != serializer.definingClass) type = type.superclass?.let { classDefByOrNull(it) }
+    if (type == null) throw PatchException("$serializer is not a method of $forecastType or its superclasses")
+
+    // The factory: the one method creating the sender, starting with a branch on its one boolean parameter.
+    val factories = mapsMethods { method ->
+        method.implementation!!.instructions.any {
+            it.opcode == Opcode.NEW_INSTANCE && ((it as ReferenceInstruction).reference as? TypeReference)?.type == sender.type
+        }
+    }
+    val factory = factories.singleOrNull()
+        ?: throw PatchException("Expected one factory of ${sender.type}, found ${factories.joinToString()}")
+    val switches = factory.parameterTypes.indices.filter { factory.parameterTypes[it].toString() == "Z" }
+    val switchIndex = switches.singleOrNull() ?: throw PatchException("Expected one boolean parameter in $factory")
+    val sizes = factory.parameterTypes.map { if (it.toString() == "J" || it.toString() == "D") 2 else 1 }
+    val isStatic = AccessFlags.STATIC.isSet(factory.accessFlags)
+    val firstParameter = factory.implementation!!.registerCount - sizes.sum() - if (isStatic) 0 else 1
+    val switchRegister = firstParameter + sizes.take(switchIndex).sum() + if (isStatic) 0 else 1
+    val first = factory.implementation!!.instructions.first()
+    if (first.opcode !in setOf(Opcode.IF_EQZ, Opcode.IF_NEZ) || (first as OneRegisterInstruction).registerA != switchRegister) {
+        throw PatchException("$factory does not start by checking its boolean parameter")
+    }
+
+    // The send method's registers: locals first, then this and the forecast. At its first instruction every local is free.
+    val sendImplementation = send.implementation!!
+    val forecastRegister = sendImplementation.registerCount - 1
+    if (sendImplementation.registerCount < 3 || forecastRegister > 15) {
+        throw PatchException("Unexpected registers in $send: ${sendImplementation.registerCount}")
+    }
+
+    // The sender's constructor sets its "provider found" flag from one lookup of google_maps_energy (system apps only),
+    // and both forecast builders skip while it is false: on DiLink 5 Maps builds no forecast. The lookup goes through
+    // the extension (forecastLookup: Maps' answer, or with BYD battery on a placeholder; the sender only checks null).
+    val constructors = sender.methods.filter { it.name == "<init>" && it.implementation != null }
+    val constructor = constructors.singleOrNull()
+        ?: throw PatchException("Expected one constructor in ${sender.type}, found ${constructors.size}")
+    val constructorCode = constructor.implementation!!.instructions.toList()
+    val lookups = constructorCode.indices.filter {
+        constructorCode[it].opcode == Opcode.INVOKE_VIRTUAL && memberKey(constructorCode[it]) == RESOLVE_PROVIDER
+    }
+    val lookup = lookups.singleOrNull()
+        ?: throw PatchException("Expected one provider lookup in $constructor, found ${lookups.size}")
+    val lookupCall = constructorCode[lookup] as FiveRegisterInstruction
+    val named = constructorCode.subList(0, lookup).lastOrNull { it.overwrites(lookupCall.registerD) }
+    if (lookupCall.registerCount != 3 || named?.opcode != Opcode.CONST_STRING || named.stringValue() != OEM_ENERGY_AUTHORITY) {
+        throw PatchException("The provider lookup in $constructor is not for $OEM_ENERGY_AUTHORITY")
+    }
+    val lookupResult = constructorCode.getOrNull(lookup + 1)
+    val lookupCheck = constructorCode.getOrNull(lookup + 2)
+    if (lookupResult?.opcode != Opcode.MOVE_RESULT_OBJECT || lookupCheck?.opcode !in setOf(Opcode.IF_NEZ, Opcode.IF_EQZ) ||
+        (lookupCheck as OneRegisterInstruction).registerA != (lookupResult as OneRegisterInstruction).registerA
+    ) {
+        throw PatchException("The provider lookup in $constructor is not followed by a null check of its result")
+    }
+
+    mutableMethodOf(factory).addInstructions(
+        0,
+        """
+            invoke-static/range { v$switchRegister .. v$switchRegister }, $BYD_BATTERY_CLASS->forecastListener(Z)Z
+            move-result v$switchRegister
+        """.trimIndent(),
+    )
+    val mutableSend = mutableMethodOf(send)
+    mutableSend.addInstructionsWithLabels(
+        0,
+        """
+            invoke-static {}, $BYD_BATTERY_CLASS->forecastIntercept()Z
+            move-result v0
+            if-eqz v0, :morphe_forecast_send
+            invoke-virtual { v$forecastRegister }, ${serializer.definingClass}->${serializer.name}()[B
+            move-result-object v0
+            invoke-static { v0 }, $BYD_BATTERY_CLASS->captureForecast([B)V
+            return-void
+        """.trimIndent(),
+        ExternalLabel("morphe_forecast_send", mutableSend.implementation!!.instructions[0]),
+    )
+    mutableMethodOf(constructor).replaceInstruction(
+        lookup,
+        BuilderInstruction35c(
+            Opcode.INVOKE_STATIC, lookupCall.registerCount, lookupCall.registerC, lookupCall.registerD,
+            lookupCall.registerE, lookupCall.registerF, lookupCall.registerG, forecastLookupReference,
+        ),
+    )
+    bydLogger.info(
+        "Energy forecast: factory $factory (switch v$switchRegister), sender $send (forecast v$forecastRegister, " +
+            "serializer ${serializer.definingClass}->${serializer.name}), provider lookup at $lookup in $constructor",
+    )
 }
 
 // The stub provider that owns our energy-model authority (see BydEnergyModelProvider).

@@ -4,6 +4,9 @@ import android.content.Context;
 import android.content.ContextWrapper;
 import android.os.SystemClock;
 
+import org.json.JSONException;
+import org.json.JSONObject;
+
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
 
@@ -13,7 +16,7 @@ import java.lang.reflect.Method;
  * SDK checks for their device; they do not grant Android platform permissions.
  * <p>
  * Copied from fank-morphe-maps-patches 1.4.0; only the package differs, plus {@link BydBatterySource},
- * which {@link TsEnergyReader} also implements for DiLink 5.
+ * which {@link TsEnergyReader} also implements for DiLink 5, and a hybrid's levels ({@link #readLevels}).
  */
 final class BydEnergyReader implements BydBatterySource {
     static final class Sample {
@@ -31,11 +34,19 @@ final class BydEnergyReader implements BydBatterySource {
         double totalConsumptionKwhPer100Km = Double.NaN;
         /** Recent average; its exact window/reset behavior is not established. */
         double recentConsumptionKwhPer100Km = Double.NaN;
-        /** Display-speed signal, accepted only with metric speed and mileage units. */
+        /** Display-speed signal: with metric speed and mileage units, else once BydCarUnits has measured its unit. */
         double speedKmh = Double.NaN;
+        /** The same signal as the car gives it, when the units are not both metric. */
+        double speedRaw = Double.NaN;
+        /** GPS speed of the last fresh fix (BydAltitude.speedKmh), for data only: never used to accept a reading. */
+        double gpsKmh = Double.NaN;
         int consumptionUnit = -1;
         int speedUnit = -1;
         int mileageUnit = -1;
+        /** Fuel in the tank, percent, and the distance left on it as the car gives it; -1 without one ({@link #readLevels} only). */
+        int fuel = -1, fuelRange = -1;
+        /** What kept {@link #readLevels} from the state of charge, null when the car gave one. */
+        Throwable refused;
         /** Optional getter/unit availability, separate from required battery validity. */
         String telemetryStatus;
     }
@@ -49,6 +60,8 @@ final class BydEnergyReader implements BydBatterySource {
             "android.permission.BYDAUTO_INSTRUMENT_COMMON",
     };
     private static final int TOTAL_MILEAGE = 2;
+    /** Above any fuel tank's distance, in km or miles; the SDK's own limit, 4095, stands for no value. */
+    private static final int MAX_FUEL_RANGE = 2000;
     private static final int METRIC_UNIT = 1;
 
     private Object statistic;
@@ -64,8 +77,15 @@ final class BydEnergyReader implements BydBatterySource {
     private Method speedGetter;
     private Method speedUnitGetter;
     private Method mileageUnitGetter;
+    private Method fuelGetter;
+    private Method fuelRangeGetter;
     private boolean optionalInitAttempted;
     private String optionalInitStatus = "optional_init=not_attempted";
+    /** The last values as the car gave them, before any check, for the report: NaN before a read or when one failed. */
+    private volatile double givenSoc = Double.NaN, givenEnergy = Double.NaN, givenMileage = Double.NaN, givenFuel = Double.NaN,
+            givenFuelRange = Double.NaN;
+    /** From the display speed to km/h for {@link #speedKmh}, null while unknown: set with each full read (BydCarUnits). */
+    volatile BydCarUnits.Speed speedUnit;
 
     @Override
     public String init(Context context) {
@@ -104,9 +124,9 @@ final class BydEnergyReader implements BydBatterySource {
         Sample sample = new Sample();
         sample.elapsed = SystemClock.elapsedRealtime();
         sample.wall = System.currentTimeMillis();
-        sample.soc = ((Number) invoke(socGetter, statistic)).doubleValue();
-        sample.energy = ((Number) invoke(energyGetter, power)).doubleValue();
-        sample.mileage = ((Number) invoke(mileageGetter, statistic, TOTAL_MILEAGE)).intValue();
+        givenSoc = sample.soc = ((Number) invoke(socGetter, statistic)).doubleValue();
+        givenEnergy = sample.energy = ((Number) invoke(energyGetter, power)).doubleValue();
+        givenMileage = sample.mileage = ((Number) invoke(mileageGetter, statistic, TOTAL_MILEAGE)).intValue();
         int raw;
         try {
             raw = ((Number) invoke(rawGetter, statistic)).intValue();
@@ -115,15 +135,70 @@ final class BydEnergyReader implements BydBatterySource {
         }
         // Reject SDK error sentinels and implausible values instead of showing them.
         sample.raw = raw >= 1 && raw <= 5000 ? raw : -1;
-        if (!(sample.soc >= 0 && sample.soc <= 100)) return null;
-        if (!(sample.energy > 0 && sample.energy < 150)) return null;
-        if (sample.mileage <= 0) return null;
+        if (!validSoc(sample.soc) || !validEnergy(sample.energy) || sample.mileage <= 0) return null;
         try {
             readOptional(sample);
         } catch (Throwable ignored) {
             sample.telemetryStatus = "optional_read=unavailable";
         }
         return sample;
+    }
+
+    /**
+     * A hybrid's levels ({@link BydHybrid}), where {@link #read} may never pass: each value alone, NaN or -1 for one the car
+     * does not give, with the units and the speed. Never throws.
+     */
+    Sample readLevels() {
+        Sample sample = new Sample();
+        sample.elapsed = SystemClock.elapsedRealtime();
+        sample.wall = System.currentTimeMillis();
+        sample.raw = -1;
+        double soc = Double.NaN;
+        try {
+            soc = ((Number) invoke(socGetter, statistic)).doubleValue();
+        } catch (Throwable error) {
+            sample.refused = error;
+        }
+        givenSoc = soc;
+        double energy = givenEnergy = optionalNumber(energyGetter, power);
+        double mileage = givenMileage = optionalNumber(mileageGetter, statistic, TOTAL_MILEAGE);
+        double fuel = givenFuel = optionalNumber(fuelGetter, statistic);
+        double fuelRange = givenFuelRange = optionalNumber(fuelRangeGetter, statistic);
+        sample.soc = validSoc(soc) ? soc : Double.NaN;
+        sample.energy = validEnergy(energy) ? energy : Double.NaN;
+        sample.mileage = mileage > 0 ? (int) mileage : -1;
+        sample.fuel = fuel >= 0 && fuel <= 100 ? (int) Math.round(fuel) : -1;
+        sample.fuelRange = fuelRange >= 0 && fuelRange <= MAX_FUEL_RANGE ? (int) Math.round(fuelRange) : -1;
+        try {
+            readOptional(sample);
+        } catch (Throwable ignored) {
+            sample.telemetryStatus = "optional_read=unavailable";
+        }
+        return sample;
+    }
+
+    private static boolean validSoc(double percent) {
+        return percent >= 0 && percent <= 100;
+    }
+
+    private static boolean validEnergy(double kwh) {
+        return kwh > 0 && kwh < 150;
+    }
+
+    /** The last values as the car gave them, SDK errors included, for the report; of the odometer only whether it reads. */
+    JSONObject givenValues() throws JSONException {
+        return new JSONObject()
+                .put("soc", given(givenSoc))
+                .put("energy_kwh", given(givenEnergy))
+                // Without CAN FD BYD's getter multiplies by 10, an SDK error too: it then comes as 10000 to 10030.
+                .put("mileage", givenMileage >= 10000 && givenMileage <= 10030 ? "error_x10"
+                        : givenMileage > 0 ? "ok" : given(givenMileage))
+                .put("fuel_percent", given(givenFuel))
+                .put("fuel_range", given(givenFuelRange));
+    }
+
+    private static Object given(double value) {
+        return Double.isNaN(value) || Double.isInfinite(value) ? JSONObject.NULL : value;
     }
 
     /** Resolve optional methods once, without making them a battery-read dependency. */
@@ -134,6 +209,8 @@ final class BydEnergyReader implements BydBatterySource {
         recentConsumptionGetter = optionalMethod(statisticClass, "getLastElecConPHMValue");
         consumptionUnitGetter = optionalMethod(statisticClass, "getTotalElecConPhmUnit");
         speedGetter = optionalMethod(statisticClass, "getSpeedSignalVDisValue");
+        fuelGetter = optionalMethod(statisticClass, "getFuelPercentageValue");
+        fuelRangeGetter = optionalMethod(statisticClass, "getFuelDrivingRangeValue");
         try {
             Class<?> type = Class.forName("android.hardware.bydauto.instrument.BYDAutoInstrumentDevice");
             instrument = type.getMethod("getInstance", Context.class).invoke(null,
@@ -152,6 +229,20 @@ final class BydEnergyReader implements BydBatterySource {
         }
     }
 
+    /**
+     * The display speed alone for the speed on the map (any thread): km/h while its unit is known ({@link #speedUnit}),
+     * else NaN. One SDK call on a car set to km; on another the unit is read again with it, so that a speed is never
+     * converted by a unit the car no longer has. Never throws.
+     */
+    double speedKmh() {
+        BydCarUnits.Speed unit = speedUnit;
+        if (unit == null || Double.isNaN(unit.factor)) return Double.NaN;
+        double speed = optionalNumber(speedGetter, statistic) * unit.factor;
+        if (!unit.metric() && (optionalUnit(speedUnitGetter, instrument) != unit.speedCode
+                || optionalUnit(mileageUnitGetter, instrument) != unit.mileageCode)) return Double.NaN;
+        return Double.isFinite(speed) && speed >= 0 && speed <= 282 ? speed : Double.NaN;
+    }
+
     /** Optional failures leave NaN values, never invalidate a fresh SOC/Wh reading. */
     private void readOptional(Sample sample) {
         sample.consumptionUnit = optionalUnit(consumptionUnitGetter, statistic);
@@ -163,9 +254,11 @@ final class BydEnergyReader implements BydBatterySource {
             sample.recentConsumptionKwhPer100Km = validConsumption(
                     optionalNumber(recentConsumptionGetter, statistic));
         }
-        if (sample.speedUnit == METRIC_UNIT && sample.mileageUnit == METRIC_UNIT) {
-            double speed = optionalNumber(speedGetter, statistic);
-            if (Double.isFinite(speed) && speed >= 0 && speed <= 282) sample.speedKmh = speed;
+        boolean metric = sample.speedUnit == METRIC_UNIT && sample.mileageUnit == METRIC_UNIT;
+        double speed = optionalNumber(speedGetter, statistic);
+        if (Double.isFinite(speed) && speed >= 0 && speed <= 282) {
+            if (metric) sample.speedKmh = speed;
+            else sample.speedRaw = speed;
         }
         sample.telemetryStatus = optionalInitStatus
                 + ";consumption_unit=" + sample.consumptionUnit
@@ -184,10 +277,10 @@ final class BydEnergyReader implements BydBatterySource {
         }
     }
 
-    private static double optionalNumber(Method method, Object target) {
+    private static double optionalNumber(Method method, Object target, Object... args) {
         if (method == null || target == null) return Double.NaN;
         try {
-            Object value = invoke(method, target);
+            Object value = invoke(method, target, args);
             return value instanceof Number ? ((Number) value).doubleValue() : Double.NaN;
         } catch (Throwable e) {
             return Double.NaN;
@@ -223,7 +316,8 @@ final class BydEnergyReader implements BydBatterySource {
         return e.getClass().getSimpleName() + ": " + e.getMessage();
     }
 
-    private static final class ReadContext extends ContextWrapper {
+    /** Answers only the given SDK checks; everything else is the app's own context. */
+    static final class ReadContext extends ContextWrapper {
         private final String[] allowed;
 
         ReadContext(Context base) {
